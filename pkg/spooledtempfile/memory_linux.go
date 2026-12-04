@@ -15,15 +15,22 @@ var (
 	cgv2UsagePath = "/sys/fs/cgroup/memory.current"
 	cgv2HighPath  = "/sys/fs/cgroup/memory.high"
 	cgv2MaxPath   = "/sys/fs/cgroup/memory.max"
+	cgv2StatPath  = "/sys/fs/cgroup/memory.stat"
 
 	cgv1UsagePath = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
 	cgv1LimitPath = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+	cgv1StatPath  = "/sys/fs/cgroup/memory/memory.stat"
 
 	procMeminfoPath = "/proc/meminfo"
 )
 
 // getSystemMemoryUsedFraction returns used/limit for the container if
 // cgroup limits are set; otherwise falls back to host /proc/meminfo.
+//
+// For cgroups, "used" is the working set: usage minus inactive file cache, the
+// same figure kubelet uses for eviction (container_memory_working_set_bytes).
+// Raw usage includes page cache, which the kernel only reclaims near the limit,
+// so a container that writes files steadily would otherwise read as ~100% used.
 var getSystemMemoryUsedFraction = func() (float64, error) {
 	probes := []func() (float64, bool, error){
 		cgroupV2UsedFraction,
@@ -83,16 +90,20 @@ func cgroupV2UsedFraction() (frac float64, ok bool, err error) {
 	}
 
 	// Choose denominator: prefer valid 'high' unless it is >= max.
+	var limit uint64
 	switch {
 	case haveHigh && haveMax && high < max:
-		return float64(usage) / float64(high), true, nil
+		limit = high
 	case haveMax:
-		return float64(usage) / float64(max), true, nil
+		limit = max
 	case haveHigh:
-		return float64(usage) / float64(high), true, nil
+		limit = high
 	default:
 		return 0, false, nil // no effective limit
 	}
+
+	usage = workingSet(usage, cgv2StatPath, "inactive_file")
+	return float64(usage) / float64(limit), true, nil
 }
 
 func cgroupV1UsedFraction() (frac float64, ok bool, err error) {
@@ -114,42 +125,72 @@ func cgroupV1UsedFraction() (frac float64, ok bool, err error) {
 		return 0, false, nil
 	}
 
+	// total_inactive_file is hierarchical (includes child cgroups), matching usage_in_bytes.
+	usage = workingSet(usage, cgv1StatPath, "total_inactive_file")
+
 	return float64(usage) / float64(limit), true, nil
 }
 
-func hostMeminfoUsedFraction() (float64, error) {
-	f, err := os.Open(procMeminfoPath)
+// workingSet returns usage minus the inactive file cache reported under key in
+// the memory.stat file at statPath, clamped at 0. Inactive file pages are the
+// first the kernel reclaims under pressure, so they contribute little to OOM risk
+// (dirty pages among them are freed once written back; the kernel throttles writers
+// rather than letting them accumulate).
+// If memory.stat cannot be read or lacks the key, usage is returned unchanged:
+// that is the previous (more conservative) behaviour, never a less safe one.
+func workingSet(usage uint64, statPath, key string) uint64 {
+	stat, err := readKeyValueFile(statPath)
 	if err != nil {
-		return 0, fmt.Errorf("failed to open %s: %v", procMeminfoPath, err)
+		return usage
+	}
+	inactive, ok := stat[key]
+	if !ok {
+		return usage
+	}
+	if inactive >= usage {
+		return 0
+	}
+	return usage - inactive
+}
+
+// readKeyValueFile parses a file of "<key> <value>" lines (cgroup memory.stat)
+// or "<key>: <value> [unit]" lines (/proc/meminfo). Keys are returned without the
+// trailing colon; lines whose value is not a uint64 are skipped.
+func readKeyValueFile(path string) (map[string]uint64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open %s: %v", path, err)
 	}
 	defer f.Close()
 
-	var memTotal, memAvailable, memFree, buffers, cached uint64
+	kv := make(map[string]uint64)
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		line := sc.Text()
-		fields := strings.Fields(line)
+		fields := strings.Fields(sc.Text())
 		if len(fields) < 2 {
 			continue
 		}
-		key := strings.TrimRight(fields[0], ":")
-		val, _ := strconv.ParseUint(fields[1], 10, 64) // kB
-		switch key {
-		case "MemTotal":
-			memTotal = val
-		case "MemAvailable":
-			memAvailable = val
-		case "MemFree":
-			memFree = val
-		case "Buffers":
-			buffers = val
-		case "Cached":
-			cached = val
+		v, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			continue
 		}
+		kv[strings.TrimSuffix(fields[0], ":")] = v
 	}
 	if err := sc.Err(); err != nil {
-		return 0, fmt.Errorf("scanner error reading /proc/meminfo: %v", err)
+		return nil, fmt.Errorf("scanner error reading %s: %v", path, err)
 	}
+	return kv, nil
+}
+
+func hostMeminfoUsedFraction() (float64, error) {
+	mi, err := readKeyValueFile(procMeminfoPath)
+	if err != nil {
+		return 0, err
+	}
+
+	// Values are in kB; the unit cancels in the fraction. Missing keys read as 0.
+	memTotal, memAvailable := mi["MemTotal"], mi["MemAvailable"]
+	memFree, buffers, cached := mi["MemFree"], mi["Buffers"], mi["Cached"]
 	if memTotal == 0 {
 		return 0, fmt.Errorf("could not find MemTotal in /proc/meminfo")
 	}
@@ -162,7 +203,6 @@ func hostMeminfoUsedFraction() (float64, error) {
 		used = memTotal - approxAvailable
 	}
 
-	// meminfo is in kB; unit cancels in the fraction
 	return float64(used) / float64(memTotal), nil
 }
 

@@ -65,7 +65,12 @@ type CustomHTTPClient struct {
 	DigestAlgorithm        DigestAlgorithm
 	closeDNSCache          func()
 	closeDedupeCache       func()
-	// MaxRAMUsageFraction is the fraction of system RAM above which we'll force spooling to disk. For example, 0.5 = 50%.
+	// MaxRAMUsageFraction is the fraction of available memory (the cgroup limit, or system RAM) above which we'll force
+	// spooling to disk. For example, 0.5 = 50%.
+	// On Linux in a memory-limited cgroup it is a fraction of the limit (v2: memory.high if stricter, else memory.max;
+	// v1: memory.limit_in_bytes), and usage is the working set: usage minus inactive file cache, as in kubelet's
+	// container_memory_working_set_bytes.
+	// On Linux without a cgroup limit it is (MemTotal - MemAvailable) / MemTotal. Other platforms use their own measure.
 	// If set to <= 0, the default value is DefaultMaxRAMUsageFraction.
 	MaxRAMUsageFraction float64
 	randomLocalIP       bool
