@@ -201,15 +201,16 @@ func TestCgroupV2_SubtractsInactiveFile(t *testing.T) {
 	restore := saveAndRedirectPaths(t, dir)
 	defer restore()
 
-	const mib = 1 << 20
-	writeFile(t, dir, "sys/fs/cgroup/memory.current", strconv.Itoa(5000*mib))
-	writeFile(t, dir, "sys/fs/cgroup/memory.max", strconv.Itoa(5120*mib))
+	// uint64, not int: these byte counts overflow int on 32-bit platforms.
+	const mib uint64 = 1 << 20
+	writeFile(t, dir, "sys/fs/cgroup/memory.current", strconv.FormatUint(5000*mib, 10))
+	writeFile(t, dir, "sys/fs/cgroup/memory.max", strconv.FormatUint(5120*mib, 10))
 	writeFile(t, dir, "sys/fs/cgroup/memory.stat", strings.Join([]string{
 		"inactive_file_extra 1", // before the real key: must not match as a prefix
-		"anon " + strconv.Itoa(450*mib),
-		"file " + strconv.Itoa(4400*mib),
-		"active_file " + strconv.Itoa(600*mib),
-		"inactive_file " + strconv.Itoa(3800*mib),
+		"anon " + strconv.FormatUint(450*mib, 10),
+		"file " + strconv.FormatUint(4400*mib, 10),
+		"active_file " + strconv.FormatUint(600*mib, 10),
+		"inactive_file " + strconv.FormatUint(3800*mib, 10),
 		"",
 	}, "\n"))
 
