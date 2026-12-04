@@ -16,7 +16,8 @@ const (
 	InitialBufferSize = 64 * 1024 // 64 KB initial buffer size
 	// MaxInMemorySize is the max number of bytes (currently 1MB) to hold in memory before starting to write to disk
 	MaxInMemorySize = 1024 * 1024
-	// DefaultMaxRAMUsageFraction is the default fraction of system RAM above which we'll force spooling to disk
+	// DefaultMaxRAMUsageFraction is the default fraction of available memory (the cgroup limit, or system RAM)
+	// above which we'll force spooling to disk
 	DefaultMaxRAMUsageFraction = 0.50
 )
 
@@ -63,6 +64,8 @@ type ReadWriteSeekCloser interface {
 //
 // If the system memory usage is above maxRAMUsageFraction, we skip writing
 // to memory and spool directly on disk to avoid OOM scenarios in high concurrency.
+// Usage leaves out inactive page cache: on Linux in a cgroup it is the working set
+// (usage minus inactive_file), relative to the cgroup limit.
 //
 // If threshold is less than InitialBufferSize, we default to InitialBufferSize.
 // This can cause a buffer not to spool to disk as expected given the threshold passed in.
@@ -242,9 +245,10 @@ func (s *spooledTempFile) FileName() string {
 	return ""
 }
 
-// isSystemMemoryUsageHigh returns true if current memory usage
-// exceeds s.maxRAMUsageFraction of total system memory.
-// This implementation is Linux-specific via cgroup1/2 & /proc/meminfo.
+// isSystemMemoryUsageHigh returns true if current memory usage is at least
+// s.maxRAMUsageFraction of available memory: the cgroup limit if one is set,
+// otherwise total system memory. How usage is measured is platform-specific;
+// see getSystemMemoryUsedFraction in memory_{linux,darwin,windows}.go.
 func (s *spooledTempFile) isSystemMemoryUsageHigh() bool {
 	usedFraction, err := getCachedMemoryUsage()
 	if err != nil {
